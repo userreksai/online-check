@@ -1,0 +1,87 @@
+# ========== Lark 查岗机器人配置 ==========
+# 复制为 config.yaml 后修改。所有时间均为北京时间（check.timezone）。
+
+lark:
+  app_id: "cli_xxxxxxxxxxxxxxxx"        # 开发者后台 -> 凭证与基础信息
+  app_secret: "xxxxxxxxxxxxxxxxxxxxxxxx"
+  base_url: "https://open.larksuite.com"   # Lark 国际版；飞书则改为 https://open.feishu.cn
+
+spreadsheet:
+  # 表格 URL 形如 https://xxx.larksuite.com/sheets/shtXXXXXXXX ，取 /sheets/ 后面的那段
+  # 如果表格在知识库(wiki)里，URL 中是 wiki token，需要先在表格右上角“...”里复制表格本身的链接
+  token: "shtxxxxxxxxxxxxxxxx"
+  # 每月工作表名称格式，{year} {month} 会被替换，如“12月2026 排班表”（空格不敏感）
+  sheet_title_format: "{month}月{year} 排班表"
+  # 人员名所在列的表头文字
+  name_header: "英文名"
+
+# 查岗群的 chat_id（oc_ 开头）。获取方法见 README
+chat_id: "oc_xxxxxxxxxxxxxxxxxxxxxxxx"
+
+check:
+  timezone: "Asia/Shanghai"
+  reply_window_minutes: 30          # 查岗后多少分钟内回复算在岗
+  windows:                          # 随机查岗时间区间（可多段）
+    - ["10:00", "19:00"]
+  exclude:                          # 不会被选中的时间段（吃饭休息）
+    - ["12:00", "13:00"]
+  times_per_day: 1                  # 每天随机查岗次数
+  weekdays: [1, 2, 3, 4, 5, 6, 7]   # 哪些天查岗，1=周一 … 7=周日
+  require_image: false              # true = 必须发图片（或含图片的富文本）才算回复；false = 发任何消息都算
+  mention_all: true                 # 查岗消息是否 @所有人
+  skip_if_nobody_on_duty: true      # 此刻无人当班时不发查岗
+  # 查岗消息内容，可用变量 {minutes} {deadline} {now}
+  message: "【查岗】请当班同事在 {minutes} 分钟内（{deadline} 前）在本群发送一张当前工作截图。"
+
+# 免检人员（排班表中的英文名，不区分大小写），不参与统计
+exempt_users:
+  - zhangsan
+
+# 管理员：在群里 @机器人 即可立即触发一次查岗。可写英文名或 open_id(ou_ 开头)
+admins:
+  - zhangsan
+
+# 英文名 -> Lark open_id 的手动映射（可选）。
+# 程序会先自动用群成员显示名匹配英文名，匹配不上或有歧义的人在这里补充。
+# 运行 python main.py --dry-run 可以看到谁没匹配上。
+user_map:
+  # lisi: "ou_xxxxxxxxxxxxxxxxxxxxxxxx"
+
+admin_trigger:
+  mode: ws            # ws = 长连接接收事件（推荐，无需公网地址）；poll = 定时拉取群消息；off = 关闭
+  poll_seconds: 15    # poll 模式的拉取间隔
+
+summary:
+  webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/xxxxxxxx"
+  webhook_secret: ""  # 自定义机器人开启了“签名校验”时填写
+  post_in_chat: false # 是否同时由应用机器人把汇总发到查岗群
+
+state_file: "state.json"     # 记录当天已计划/已执行的查岗时间，重启不会重复查岗
+log_file: "duty_check.log"
+
+# 班次定义：结束时间 <= 开始时间 表示跨零点到次日
+shifts:
+  A1: "07:00-16:00"
+  B1: "08:00-17:00"
+  C1: "09:00-18:00"
+  D1: "10:00-19:00"
+  E1: "11:00-20:00"
+  F1: "12:00-21:00"
+  G1: "13:00-22:00"
+  H1: "14:00-23:00"
+  J1: "15:00-00:00"
+  K1: "16:00-01:00"
+  L1: "17:00-02:00"
+  M1: "18:00-03:00"
+  N1: "19:00-04:00"
+  P1: "20:00-05:00"
+  Q1: "21:00-06:00"
+  R1: "22:00-07:00"
+  S1: "23:00-08:00"
+  T1: "00:00-09:00"
+  U1: "01:00-10:00"
+  V1: "02:00-11:00"
+  W1: "03:00-12:00"
+  X1: "04:00-13:00"
+  Y1: "05:00-14:00"
+  Z1: "06:00-15:00"

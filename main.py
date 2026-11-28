@@ -1,0 +1,471 @@
+"""Lark 查岗机器人
+
+用法：
+  python main.py                    # 常驻运行：每天随机时间查岗 + 管理员 @机器人 触发
+  python main.py --dry-run          # 只读：打印此刻当班人员、英文名映射结果、今天的随机时间示例，不发消息
+  python main.py --list-chats       # 列出机器人所在的群和 chat_id
+  python main.py --check-now        # 立刻执行一次完整查岗（会真的 @所有人 并发汇总），结束后退出
+  python main.py -c other.yaml ...  # 指定配置文件
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import logging
+import os
+import random
+import re
+import sys
+import threading
+import time
+from logging.handlers import RotatingFileHandler
+from typing import Any, Dict, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
+
+import yaml
+
+from lark_api import LarkAPI, LarkError, NameResolver, send_webhook
+from roster import Duty, Roster, on_duty_at, parse_hhmm, parse_roster, parse_shift_defs
+
+log = logging.getLogger("duty")
+
+
+# ====================== 配置 ======================
+class Config:
+    def __init__(self, path: str):
+        with open(path, "r", encoding="utf-8") as f:
+            c = yaml.safe_load(f) or {}
+        self.raw = c
+        lk = c["lark"]
+        self.app_id = lk["app_id"]
+        self.app_secret = lk["app_secret"]
+        self.base_url = lk.get("base_url", "https://open.larksuite.com")
+
+        sp = c["spreadsheet"]
+        self.sheet_token = sp["token"]
+        self.sheet_title_format = sp.get("sheet_title_format", "{month}月{year} 排班表")
+        self.name_header = sp.get("name_header", "英文名")
+
+        self.chat_id = c["chat_id"]
+
+        ck = c.get("check", {})
+        self.tz = ZoneInfo(ck.get("timezone", "Asia/Shanghai"))
+        self.reply_minutes = int(ck.get("reply_window_minutes", 30))
+        self.windows = [tuple(w) for w in ck.get("windows", [["10:00", "19:00"]])]
+        self.excludes = [tuple(w) for w in ck.get("exclude", [["12:00", "13:00"]])]
+        self.times_per_day = int(ck.get("times_per_day", 1))
+        self.weekdays = set(ck.get("weekdays", [1, 2, 3, 4, 5, 6, 7]))
+        self.require_image = bool(ck.get("require_image", False))
+        self.mention_all = bool(ck.get("mention_all", True))
+        self.message = ck.get("message",
+                              "【查岗】请当班同事在 {minutes} 分钟内（{deadline} 前）在本群发送一张工作截图。")
+        self.skip_if_nobody = bool(ck.get("skip_if_nobody_on_duty", True))
+
+        self.exempt = [str(x) for x in (c.get("exempt_users") or [])]
+        self.admins = [str(x) for x in (c.get("admins") or [])]
+        self.user_map = {str(k): str(v) for k, v in (c.get("user_map") or {}).items()}
+
+        at = c.get("admin_trigger", {})
+        self.admin_mode = at.get("mode", "ws")
+        self.poll_seconds = int(at.get("poll_seconds", 15))
+
+        sm = c.get("summary", {})
+        self.webhook_url = sm.get("webhook_url", "")
+        self.webhook_secret = sm.get("webhook_secret", "")
+        self.summary_in_chat = bool(sm.get("post_in_chat", False))
+
+        self.shifts = parse_shift_defs(c["shifts"])
+        self.state_file = c.get("state_file", "state.json")
+        self.log_file = c.get("log_file", "duty_check.log")
+
+
+# ====================== 核心 ======================
+class DutyBot:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.api = LarkAPI(cfg.app_id, cfg.app_secret, cfg.base_url)
+        self.check_lock = threading.Lock()
+        self._resolver: Optional[NameResolver] = None
+        self._resolver_at = 0.0
+        self._bot_open_id: Optional[str] = None
+
+    # ---- 工具 ----
+    def now(self) -> dt.datetime:
+        return dt.datetime.now(self.cfg.tz)
+
+    def bot_open_id(self) -> str:
+        if not self._bot_open_id:
+            self._bot_open_id = self.api.bot_open_id()
+            log.info("机器人 open_id = %s", self._bot_open_id)
+        return self._bot_open_id
+
+    def resolver(self, force: bool = False) -> NameResolver:
+        if force or not self._resolver or time.time() - self._resolver_at > 600:
+            members = self.api.list_chat_members(self.cfg.chat_id)
+            self._resolver = NameResolver(members, self.cfg.user_map)
+            self._resolver_at = time.time()
+            log.info("已加载群成员 %d 人", len(members))
+        return self._resolver
+
+    def admin_ids(self) -> Set[str]:
+        r = self.resolver()
+        ids = set()
+        for a in self.cfg.admins:
+            oid = r.resolve(a)
+            if oid:
+                ids.add(oid)
+            else:
+                log.warning("管理员 %s 无法映射到群成员 open_id（请在 user_map 里配置）", a)
+        return ids
+
+    # ---- 排班 ----
+    def _month_title(self, year: int, month: int) -> str:
+        return self.cfg.sheet_title_format.format(year=year, month=month, mm=f"{month:02d}")
+
+    def load_roster(self, when: dt.datetime) -> Roster:
+        """读取当月排班；如果是每月 1 号，再读上个月（判断上月末的跨夜班）。"""
+        sheets = self.api.list_sheets(self.cfg.sheet_token)
+        by_title = {re.sub(r"\s+", "", s.get("title", "")): s for s in sheets}
+        months = [(when.year, when.month)]
+        if when.day == 1:
+            prev = when.replace(day=1) - dt.timedelta(days=1)
+            months.append((prev.year, prev.month))
+        roster: Optional[Roster] = None
+        for y, m in months:
+            title = self._month_title(y, m)
+            sheet = by_title.get(re.sub(r"\s+", "", title))
+            if not sheet:
+                if (y, m) == (when.year, when.month):
+                    raise LarkError(f"表格中找不到工作表“{title}”，现有：{[s.get('title') for s in sheets]}")
+                log.warning("找不到上月工作表“%s”，跳过", title)
+                continue
+            values = self.api.read_sheet(self.cfg.sheet_token, sheet)
+            r = parse_roster(values, y, m, self.cfg.name_header)
+            log.info("已读取“%s”：%d 人", title, len(r.names))
+            roster = r if roster is None else roster.merge(r)
+        assert roster is not None
+        return roster
+
+    def current_duty(self, when: dt.datetime) -> Tuple[List[Duty], List[str]]:
+        roster = self.load_roster(when)
+        return on_duty_at(when, roster, self.cfg.shifts, self.cfg.exempt)
+
+    # ---- 一次查岗 ----
+    def run_check(self, trigger: str = "定时", trigger_msg_id: Optional[str] = None) -> bool:
+        if not self.check_lock.acquire(blocking=False):
+            log.info("已有查岗在进行，忽略本次触发（%s）", trigger)
+            if trigger_msg_id:
+                self._safe(lambda: self.api.reply_text(trigger_msg_id, "已有一轮查岗正在进行，请稍后再试。"))
+            return False
+        try:
+            self._run_check(trigger)
+            return True
+        except Exception as e:  # noqa
+            log.exception("查岗失败")
+            self._notify_error(f"查岗失败（{trigger}）：{e}")
+            return False
+        finally:
+            self.check_lock.release()
+
+    def _run_check(self, trigger: str) -> None:
+        cfg = self.cfg
+        start = self.now()
+        duties, unknown = self.current_duty(start)
+        if unknown:
+            log.warning("无法识别的班次代码（未计入当班）：%s", unknown)
+        log.info("[%s] 当班 %d 人：%s", trigger, len(duties), [f"{d.name}({d.code})" for d in duties])
+
+        if not duties and cfg.skip_if_nobody:
+            log.info("当前无人当班，跳过本次查岗")
+            self._send_summary(start, start, trigger, [], [], {}, unknown, skipped=True)
+            return
+
+        deadline = start + dt.timedelta(minutes=cfg.reply_minutes)
+        text = cfg.message.format(minutes=cfg.reply_minutes, deadline=deadline.strftime("%H:%M"),
+                                  now=start.strftime("%H:%M"))
+        if cfg.mention_all:
+            text = '<at user_id="all">所有人</at> ' + text
+        sent = self.api.send_text(cfg.chat_id, text)
+        sent_ms = int(sent.get("create_time") or int(time.time() * 1000))
+        log.info("已发送查岗消息，等待 %d 分钟，截止 %s", cfg.reply_minutes, deadline.strftime("%H:%M"))
+
+        time.sleep(max(0, (deadline - self.now()).total_seconds()))
+
+        msgs = self.api.list_messages(cfg.chat_id, sent_ms // 1000, int(deadline.timestamp()) + 1)
+        end_ms = int(deadline.timestamp() * 1000)
+        replied: Set[str] = set()
+        for m in msgs:
+            if (m.get("sender") or {}).get("sender_type") != "user" or m.get("deleted"):
+                continue
+            ct = int(m.get("create_time") or 0)
+            if ct < sent_ms or ct > end_ms:
+                continue
+            if cfg.require_image and not self._has_image(m):
+                continue
+            replied.add(m["sender"]["id"])
+
+        resolver = self.resolver(force=True)
+        ids: Dict[str, Optional[str]] = {d.name: resolver.resolve(d.name) for d in duties}
+        missing = [d for d in duties if not ids[d.name] or ids[d.name] not in replied]
+        log.info("未回复 %d 人：%s", len(missing), [d.name for d in missing])
+        self._send_summary(start, deadline, trigger, duties, missing, ids, unknown)
+
+    @staticmethod
+    def _has_image(m: Dict[str, Any]) -> bool:
+        t = m.get("msg_type")
+        if t == "image":
+            return True
+        if t == "post":
+            c = (m.get("body") or {}).get("content") or ""
+            return '"tag":"img"' in c.replace(" ", "") or '"image_key"' in c
+        return False
+
+    # ---- 汇总 ----
+    def _send_summary(self, start: dt.datetime, deadline: dt.datetime, trigger: str,
+                      duties: List[Duty], missing: List[Duty], ids: Dict[str, Optional[str]],
+                      unknown: List[str], skipped: bool = False) -> None:
+        cfg = self.cfg
+        title = f"查岗汇总 {start:%Y-%m-%d %H:%M}（{trigger}）"
+        T = lambda s: {"tag": "text", "text": s}  # noqa
+        lines: List[List[Dict[str, Any]]] = []
+        if skipped:
+            lines.append([T("当前排班表中无人当班，本次未发起查岗。")])
+        else:
+            lines.append([T(f"查岗时间：{start:%H:%M}，回复截止：{deadline:%H:%M}")])
+            lines.append([T(f"当班人员（{len(duties)} 人）：" +
+                            "、".join(f"{d.name}({d.code} {d.start:%H:%M}-{d.end:%H:%M})" for d in duties))])
+            if missing:
+                row = [T(f"未回复（{len(missing)} 人）：")]
+                for d in missing:
+                    if ids.get(d.name):
+                        row += [{"tag": "at", "user_id": ids[d.name]}, T(f"({d.name}) ")]
+                    else:
+                        row.append(T(f"{d.name}[未找到账号] "))
+                lines.append(row)
+                lines.append([T("请以上同事尽快在群内回复截图。")])
+            else:
+                lines.append([T("全部当班人员均已回复 ✅")])
+            unmapped = [n for n, v in ids.items() if not v]
+            if unmapped:
+                lines.append([T("⚠ 以下英文名未能匹配到群成员（按未回复处理，请在 user_map 中配置）：" +
+                                "、".join(unmapped))])
+        if unknown:
+            lines.append([T("⚠ 无法识别的班次代码（未计入当班）：" + "、".join(unknown))])
+
+        if cfg.webhook_url:
+            self._safe(lambda: send_webhook(cfg.webhook_url, title, lines, cfg.webhook_secret))
+        if cfg.summary_in_chat:
+            plain = title + "\n" + "\n".join(
+                "".join(e["text"] if e["tag"] == "text" else f'<at user_id="{e["user_id"]}"></at>' for e in ln)
+                for ln in lines)
+            self._safe(lambda: self.api.send_text(cfg.chat_id, plain))
+        log.info("汇总已发送")
+
+    def _notify_error(self, msg: str) -> None:
+        if self.cfg.webhook_url:
+            self._safe(lambda: send_webhook(self.cfg.webhook_url, "查岗机器人异常",
+                                            [[{"tag": "text", "text": msg}]], self.cfg.webhook_secret))
+
+    @staticmethod
+    def _safe(fn) -> None:
+        try:
+            fn()
+        except Exception:  # noqa
+            log.exception("发送失败")
+
+    # ====================== 管理员触发 ======================
+    def handle_message(self, chat_id: str, sender_id: str, message_id: str,
+                       mention_ids: List[str]) -> None:
+        if chat_id != self.cfg.chat_id:
+            return
+        if self.bot_open_id() not in mention_ids:
+            return
+        if sender_id not in self.admin_ids():
+            log.info("非管理员 %s @机器人，忽略", sender_id)
+            return
+        name = self.resolver().id2name.get(sender_id, sender_id)
+        log.info("管理员 %s 触发查岗", name)
+        threading.Thread(target=self.run_check, args=(f"管理员 {name} 触发", message_id),
+                         daemon=True).start()
+
+    def run_ws(self) -> None:
+        import lark_oapi as lark
+        from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
+
+        seen: Dict[str, float] = {}
+
+        def on_msg(data: P2ImMessageReceiveV1) -> None:
+            try:
+                ev = data.event
+                msg = ev.message
+                if msg.message_id in seen:
+                    return
+                seen[msg.message_id] = time.time()
+                for k in [k for k, v in seen.items() if time.time() - v > 3600]:
+                    seen.pop(k, None)
+                mentions = [m.id.open_id for m in (msg.mentions or []) if m.id]
+                self.handle_message(msg.chat_id, ev.sender.sender_id.open_id, msg.message_id, mentions)
+            except Exception:  # noqa
+                log.exception("处理消息事件出错")
+
+        handler = (lark.EventDispatcherHandler.builder("", "")
+                   .register_p2_im_message_receive_v1(on_msg).build())
+        domain = lark.LARK_DOMAIN if "larksuite" in self.cfg.base_url else lark.FEISHU_DOMAIN
+        cli = lark.ws.Client(self.cfg.app_id, self.cfg.app_secret, event_handler=handler,
+                             domain=domain, log_level=lark.LogLevel.INFO)
+        log.info("长连接模式启动，等待管理员 @机器人 …")
+        cli.start()  # 阻塞
+
+    def run_poll(self) -> None:
+        """不用长连接时的兜底：定时拉群消息，找管理员 @机器人 的消息。"""
+        log.info("轮询模式启动（每 %d 秒），等待管理员 @机器人 …", self.cfg.poll_seconds)
+        last = int(time.time())
+        seen: Set[str] = set()
+        while True:
+            time.sleep(self.cfg.poll_seconds)
+            try:
+                now = int(time.time())
+                for m in self.api.list_messages(self.cfg.chat_id, last - 5, now):
+                    mid = m.get("message_id")
+                    if mid in seen or (m.get("sender") or {}).get("sender_type") != "user":
+                        continue
+                    seen.add(mid)
+                    mentions = [x.get("id") for x in (m.get("mentions") or [])]
+                    self.handle_message(self.cfg.chat_id, m["sender"]["id"], mid, mentions)
+                last = now
+                if len(seen) > 5000:
+                    seen.clear()
+            except Exception:  # noqa
+                log.exception("轮询消息出错")
+
+
+# ====================== 每日随机调度 ======================
+def allowed_minutes(cfg: Config) -> List[int]:
+    allow: Set[int] = set()
+    for a, b in cfg.windows:
+        allow |= set(range(parse_hhmm(a), parse_hhmm(b)))
+    for a, b in cfg.excludes:
+        allow -= set(range(parse_hhmm(a), parse_hhmm(b)))
+    return sorted(allow)
+
+
+def plan_day(cfg: Config, day: dt.date, after: Optional[dt.datetime] = None) -> List[dt.datetime]:
+    """为某天随机挑选查岗时间（排除吃饭时间；多次查岗之间至少间隔一个回复窗口）。"""
+    if day.isoweekday() not in cfg.weekdays:
+        return []
+    base = dt.datetime.combine(day, dt.time(0, 0), tzinfo=cfg.tz)
+    mins = allowed_minutes(cfg)
+    if after is not None:
+        mins = [m for m in mins if base + dt.timedelta(minutes=m) > after + dt.timedelta(minutes=1)]
+    gap = cfg.reply_minutes + 1
+    for _ in range(2000):
+        if len(mins) < cfg.times_per_day:
+            break
+        pick = sorted(random.sample(mins, cfg.times_per_day))
+        if all(b - a >= gap for a, b in zip(pick, pick[1:])):
+            return [base + dt.timedelta(minutes=m, seconds=random.randint(0, 59)) for m in pick]
+    return [base + dt.timedelta(minutes=m) for m in mins[:1]] if mins else []
+
+
+def scheduler_loop(bot: DutyBot) -> None:
+    cfg = bot.cfg
+    state: Dict[str, Any] = {}
+    if os.path.exists(cfg.state_file):
+        try:
+            with open(cfg.state_file, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except Exception:  # noqa
+            state = {}
+
+    def save():
+        with open(cfg.state_file, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+
+    while True:
+        try:
+            now = bot.now()
+            today = now.date().isoformat()
+            if state.get("date") != today:
+                times = plan_day(cfg, now.date(), after=now)
+                state = {"date": today, "times": [t.isoformat() for t in times], "done": []}
+                save()
+                log.info("今日(%s)随机查岗时间：%s", today,
+                         [t.strftime("%H:%M:%S") for t in times] or "无（非查岗日或已过窗口）")
+            for t in state["times"]:
+                if t in state["done"]:
+                    continue
+                if dt.datetime.fromisoformat(t) <= now:
+                    state["done"].append(t)
+                    save()
+                    threading.Thread(target=bot.run_check, args=("定时",), daemon=True).start()
+        except Exception:  # noqa
+            log.exception("调度出错")
+        time.sleep(15)
+
+
+# ====================== 入口 ======================
+def setup_logging(path: str) -> None:
+    fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    root.addHandler(sh)
+    fh = RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
+
+
+def dry_run(bot: DutyBot) -> None:
+    now = bot.now()
+    print(f"当前北京时间：{now:%Y-%m-%d %H:%M:%S}")
+    duties, unknown = bot.current_duty(now)
+    r = bot.resolver(force=True)
+    print(f"此刻当班 {len(duties)} 人（已排除免检）：")
+    for d in duties:
+        print(f"  {d.name:<20} {d.code:<4} {d.span()}  -> {r.resolve(d.name) or '⚠ 未匹配到群成员'}")
+    if unknown:
+        print("无法识别的班次代码：", unknown)
+    print("管理员：", {a: r.resolve(a) for a in bot.cfg.admins})
+    print("免检：", bot.cfg.exempt)
+    print("今天随机查岗时间示例：", [t.strftime("%H:%M") for t in plan_day(bot.cfg, now.date())])
+    print("机器人 open_id：", bot.bot_open_id())
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Lark 查岗机器人")
+    ap.add_argument("-c", "--config", default="config.yaml")
+    ap.add_argument("--dry-run", action="store_true", help="只打印当班人员和映射，不发消息")
+    ap.add_argument("--list-chats", action="store_true", help="列出机器人所在的群及 chat_id")
+    ap.add_argument("--check-now", action="store_true", help="立即执行一次查岗后退出")
+    args = ap.parse_args()
+
+    cfg = Config(args.config)
+    setup_logging(cfg.log_file)
+    bot = DutyBot(cfg)
+
+    if args.list_chats:
+        for ch in bot.api.list_my_chats():
+            print(ch.get("chat_id"), ch.get("name"))
+        return
+    if args.dry_run:
+        dry_run(bot)
+        return
+    if args.check_now:
+        bot.run_check("手动命令")
+        return
+
+    threading.Thread(target=scheduler_loop, args=(bot,), daemon=True).start()
+    if cfg.admin_mode == "ws":
+        bot.run_ws()
+    elif cfg.admin_mode == "poll":
+        bot.run_poll()
+    else:
+        log.info("管理员触发已关闭，仅运行定时查岗")
+        while True:
+            time.sleep(3600)
+
+
+if __name__ == "__main__":
+    main()
