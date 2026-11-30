@@ -57,6 +57,7 @@ cp config.example.yaml config.yaml
 - `chat_id`：查岗群 ID，填好 app_id/secret 后运行 `python main.py --list-chats` 即可查到。
 - `check.windows` / `check.exclude`：随机查岗区间和吃饭时间（北京时间），可写多段。
 - `check.reply_window_minutes`：回复窗口，默认 30。
+- `check.times_per_day`：每天随机查岗次数，默认 1；多次时任意两次间隔不小于 `check.min_gap_minutes`（默认且最少 60 分钟）。区间放不下时尽量多排并在日志警告。
 - `exempt_users`：免检人员英文名，不参与统计。
 - `admins`：可以 @机器人 触发查岗的人（英文名或 open_id）。
 - `summary.webhook_url`：汇总推送地址。

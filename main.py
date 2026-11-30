@@ -56,7 +56,9 @@ class Config:
         self.reply_minutes = int(ck.get("reply_window_minutes", 30))
         self.windows = [tuple(w) for w in ck.get("windows", [["10:00", "19:00"]])]
         self.excludes = [tuple(w) for w in ck.get("exclude", [["12:00", "13:00"]])]
-        self.times_per_day = int(ck.get("times_per_day", 1))
+        self.times_per_day = max(1, int(ck.get("times_per_day", 1)))
+        # 同一天多次查岗之间的最小间隔（分钟），至少 60
+        self.min_gap_minutes = max(60, int(ck.get("min_gap_minutes", 60)))
         self.weekdays = set(ck.get("weekdays", [1, 2, 3, 4, 5, 6, 7]))
         self.require_image = bool(ck.get("require_image", False))
         self.mention_all = bool(ck.get("mention_all", True))
@@ -385,21 +387,43 @@ def allowed_minutes(cfg: Config) -> List[int]:
 
 
 def plan_day(cfg: Config, day: dt.date, after: Optional[dt.datetime] = None) -> List[dt.datetime]:
-    """为某天随机挑选查岗时间（排除吃饭时间；多次查岗之间至少间隔一个回复窗口）。"""
+    """为某天随机挑选 times_per_day 个查岗时间。
+
+    - 只在 windows 内、避开 exclude（吃饭时间）；
+    - 任意两次间隔 >= min_gap_minutes（至少 60 分钟），且不短于回复窗口；
+    - 区间放不下这么多次时，尽量多排，并在日志里警告。
+    """
     if day.isoweekday() not in cfg.weekdays:
         return []
     base = dt.datetime.combine(day, dt.time(0, 0), tzinfo=cfg.tz)
     mins = allowed_minutes(cfg)
     if after is not None:
         mins = [m for m in mins if base + dt.timedelta(minutes=m) > after + dt.timedelta(minutes=1)]
-    gap = cfg.reply_minutes + 1
-    for _ in range(2000):
-        if len(mins) < cfg.times_per_day:
-            break
-        pick = sorted(random.sample(mins, cfg.times_per_day))
-        if all(b - a >= gap for a, b in zip(pick, pick[1:])):
-            return [base + dt.timedelta(minutes=m, seconds=random.randint(0, 59)) for m in pick]
-    return [base + dt.timedelta(minutes=m) for m in mins[:1]] if mins else []
+    if not mins:
+        return []
+    n = cfg.times_per_day
+    gap = max(cfg.min_gap_minutes, cfg.reply_minutes + 1)
+    ok = lambda p: all(b - a >= gap for a, b in zip(p, p[1:]))  # noqa
+    pick: List[int] = []
+    if len(mins) >= n:
+        for _ in range(3000):
+            cand = sorted(random.sample(mins, n))
+            if ok(cand):
+                pick = cand
+                break
+    if not pick:
+        # 随机抽样没成功：贪心随机挑，尽量排满
+        pool = mins[:]
+        random.shuffle(pool)
+        for m in pool:
+            if all(abs(m - x) >= gap for x in pick):
+                pick.append(m)
+                if len(pick) == n:
+                    break
+        pick.sort()
+        if len(pick) < n:
+            log.warning("查岗区间放不下 %d 次（间隔 >= %d 分钟），今天只安排 %d 次", n, gap, len(pick))
+    return [base + dt.timedelta(minutes=m, seconds=random.randint(0, 59)) for m in pick]
 
 
 def scheduler_loop(bot: DutyBot) -> None:
