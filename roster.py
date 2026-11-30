@@ -129,6 +129,11 @@ def parse_roster(values: List[List[Any]], year: int, month: int,
     return Roster(by_date, names)
 
 
+# 表示休息/请假的代码：不算当班，也不会作为“无法识别的班次”提示
+DEFAULT_REST_CODES = ("休", "休息", "年假", "事假", "病假", "调休", "婚假", "产假", "陪产假",
+                      "丧假", "公休", "OFF", "0", "-", "/")
+
+
 @dataclass
 class Duty:
     name: str
@@ -142,7 +147,8 @@ class Duty:
 
 def on_duty_at(now: dt.datetime, roster: Roster,
                shifts: Dict[str, Tuple[int, int]],
-               exempt: Iterable[str] = ()) -> Tuple[List[Duty], List[str]]:
+               exempt: Iterable[str] = (),
+               rest_codes: Iterable[str] = DEFAULT_REST_CODES) -> Tuple[List[Duty], List[str]]:
     """返回 (当班人员列表, 无法识别的班次代码提示)。
 
     规则：班次属于表格里所写的那一天，从当天的开始时间起算；
@@ -150,6 +156,7 @@ def on_duty_at(now: dt.datetime, roster: Roster,
     因此要同时看“今天”和“昨天”两列：昨天的跨夜班此刻仍在进行，也算当班。
     """
     exempt_l = {e.strip().lower() for e in exempt}
+    rest = {str(c).strip().upper() for c in rest_codes}
     tz = now.tzinfo
     today = now.date()
     found: Dict[str, Duty] = {}
@@ -159,7 +166,7 @@ def on_duty_at(now: dt.datetime, roster: Roster,
             if name.lower() in exempt_l:
                 continue
             if code not in shifts:
-                if d == today and code not in ("休", "OFF", "0", "-", "/"):
+                if d == today and code not in rest:
                     unknown.append(f"{name}:{code}")
                 continue
             s, e = shifts[code]

@@ -11,9 +11,12 @@ spreadsheet:
   # 如果表格在知识库(wiki)里，URL 中是 wiki token，需要先在表格右上角“...”里复制表格本身的链接
   token: "shtxxxxxxxxxxxxxxxx"
   # 每月工作表名称格式，{year} {month} 会被替换，如“12月2026 排班表”（空格不敏感）
+  # 月份会同时尝试“1月”和“01月”两种写法
   sheet_title_format: "{month}月{year} 排班表"
   # 人员名所在列的表头文字
   name_header: "英文名"
+  # 休息/请假代码：不算当班，也不会提示“无法识别的班次”。不写则用默认列表
+  rest_codes: ["休", "休息", "年假", "事假", "病假", "调休", "婚假", "产假", "陪产假", "丧假", "公休", "OFF"]
 
 # 查岗群的 chat_id（oc_ 开头）。获取方法见 README
 chat_id: "oc_xxxxxxxxxxxxxxxxxxxxxxxx"
@@ -55,6 +58,7 @@ summary:
   webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/xxxxxxxx"
   webhook_secret: ""  # 自定义机器人开启了“签名校验”时填写
   post_in_chat: false # 是否同时由应用机器人把汇总发到查岗群
+  send_daily_plan: true  # 每天生成随机查岗时间后，把当天的查岗时间发到这个 webhook 群
 
 state_file: "state.json"     # 记录当天已计划/已执行的查岗时间，重启不会重复查岗
 log_file: "duty_check.log"

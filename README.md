@@ -53,13 +53,15 @@ cp config.example.yaml config.yaml
 
 重点项：
 
-- `spreadsheet.sheet_title_format`：每月工作表名，默认 `"{month}月{year} 排班表"`，对应截图中的“12月2026 排班表”。
+- `spreadsheet.sheet_title_format`：每月工作表名，默认 `"{month}月{year} 排班表"`，对应截图中的“12月2026 排班表”；1~9 月会同时匹配“1月”和“01月”。
 - `chat_id`：查岗群 ID，填好 app_id/secret 后运行 `python main.py --list-chats` 即可查到。
 - `check.windows` / `check.exclude`：随机查岗区间和吃饭时间（北京时间），可写多段。
 - `check.reply_window_minutes`：回复窗口，默认 30。
 - `exempt_users`：免检人员英文名，不参与统计。
 - `admins`：可以 @机器人 触发查岗的人（英文名或 open_id）。
 - `summary.webhook_url`：汇总推送地址。
+- `summary.send_daily_plan`：每天 00:00 生成当天随机查岗时间后，把时间发到 webhook 群（默认开启）。
+- `spreadsheet.rest_codes`：休息/请假代码（休、年假、事假、病假、调休等），不算当班，也不会提示未识别。
 - `shifts`：班次表，已按你给的班次填好，调整班次只改这里。
 
 ### 英文名如何对应到 Lark 账号
@@ -78,7 +80,7 @@ cp config.example.yaml config.yaml
 - **当班判断**：以查岗发出的时刻为准。班次属于表格里所写的那一天；结束时间早于开始时间的班次（J1~S1）跨零点到次日，
   所以程序会同时看今天和昨天两列，昨天的夜班此刻还没结束也算当班。每月 1 号会额外读取上个月的表。
 - **T1~Z1**（00:00~06:00 开始）按“表格当天的凌晨”开始计算，例如 12/5 写 T1 表示 12/5 00:00-09:00。
-- `休`、空白不算当班；表中出现 `shifts` 里没有的代码，会在日志和汇总里提示。
+- `休`、`年假` 等 `rest_codes` 里的代码和空白不算当班；表中出现 `shifts` 里没有的代码，会在日志和汇总里提示。
 - **算作回复**：查岗消息发出后到截止前，在群里发过任意消息（默认）；`require_image: true` 时必须是图片或带图片的富文本。
 - 同一时间只会进行一轮查岗；查岗中管理员再次 @机器人 会被告知稍后再试。
 - 每天的随机时间写入 `state.json`，程序当天重启不会重复查岗。当天启动时已过区间则从明天开始。
@@ -110,6 +112,7 @@ nano config.yaml
 # 5. 验证
 ./venv/bin/python main.py --list-chats    # 查 chat_id 填回 config.yaml
 ./venv/bin/python main.py --dry-run       # 看当班人员和账号匹配，不发消息
+./venv/bin/python main.py --send-plan     # 把今天的查岗时间发到汇总 webhook 群（测试）
 ./venv/bin/python main.py --check-now     # 实际跑一轮（会等回复窗口结束再发汇总）
 ```
 
