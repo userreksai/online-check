@@ -4,7 +4,7 @@
   python main.py                    # 常驻运行：每天随机时间查岗 + 管理员 @机器人 触发
   python main.py --dry-run          # 只读：打印此刻当班人员、英文名映射结果、今天的随机时间示例，不发消息
   python main.py --list-chats       # 列出机器人所在的群和 chat_id
-  python main.py --send-plan        # 把今天的查岗时间发到汇总 webhook 群（测试）
+  python main.py --send-plan        # 把今天的查岗时间发到 plan_webhook_url（测试）
   python main.py --check-now        # 立刻执行一次完整查岗（会真的 @所有人 并发汇总），结束后退出
   python main.py -c other.yaml ...  # 指定配置文件
 """
@@ -77,6 +77,9 @@ class Config:
         self.webhook_secret = sm.get("webhook_secret", "")
         self.summary_in_chat = bool(sm.get("post_in_chat", False))
         self.send_daily_plan = bool(sm.get("send_daily_plan", True))
+        # 专门推送“今日查岗安排”的 webhook；为空则不推送
+        self.plan_webhook_url = (sm.get("plan_webhook_url") or "").strip()
+        self.plan_webhook_secret = sm.get("plan_webhook_secret", "") or ""
 
         self.shifts = parse_shift_defs(c["shifts"])
         self.state_file = c.get("state_file", "state.json")
@@ -278,9 +281,9 @@ class DutyBot:
         log.info("汇总已发送")
 
     def send_plan(self, day: dt.date, times: List[dt.datetime], note: str = "") -> None:
-        """把当天的随机查岗时间发到汇总 webhook 群"""
-        if not self.cfg.webhook_url:
-            log.warning("未配置 summary.webhook_url，无法发送当日查岗时间")
+        """把当天的随机查岗时间发到 summary.plan_webhook_url（为空则不发）"""
+        if not self.cfg.plan_webhook_url:
+            log.info("未配置 summary.plan_webhook_url，不推送当日查岗安排")
             return
         wd = "一二三四五六日"[day.weekday()]
         title = f"今日查岗安排 {day:%Y-%m-%d}（周{wd}）{note}"
@@ -289,9 +292,9 @@ class DutyBot:
                     f"（北京时间），每次回复窗口 {self.cfg.reply_minutes} 分钟。")
         else:
             body = "今日不安排定时查岗（非查岗日或今日查岗区间已过）。"
-        send_webhook(self.cfg.webhook_url, title, [[{"tag": "text", "text": body}]],
-                     self.cfg.webhook_secret)
-        log.info("已发送当日查岗时间到 webhook：%s", [t.strftime("%H:%M") for t in times])
+        send_webhook(self.cfg.plan_webhook_url, title, [[{"tag": "text", "text": body}]],
+                     self.cfg.plan_webhook_secret)
+        log.info("已发送当日查岗时间到 plan webhook：%s", [t.strftime("%H:%M") for t in times])
 
     def _notify_error(self, msg: str) -> None:
         if self.cfg.webhook_url:
@@ -423,7 +426,7 @@ def scheduler_loop(bot: DutyBot) -> None:
                 save()
                 log.info("今日(%s)随机查岗时间：%s", today,
                          [t.strftime("%H:%M:%S") for t in times] or "无（非查岗日或已过窗口）")
-                if cfg.send_daily_plan:
+                if cfg.send_daily_plan and cfg.plan_webhook_url:
                     bot._safe(lambda: bot.send_plan(now.date(), times))
             for t in state["times"]:
                 if t in state["done"]:
@@ -472,7 +475,7 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", help="只打印当班人员和映射，不发消息")
     ap.add_argument("--list-chats", action="store_true", help="列出机器人所在的群及 chat_id")
     ap.add_argument("--send-plan", action="store_true",
-                    help="把今天的查岗时间发到汇总 webhook（测试用；已有 state.json 时发送已计划的时间）")
+                    help="把今天的查岗时间发到 plan_webhook_url（测试用；已有 state.json 时发送已计划的时间）")
     ap.add_argument("--check-now", action="store_true", help="立即执行一次查岗后退出")
     args = ap.parse_args()
 
@@ -499,7 +502,10 @@ def main() -> None:
         else:
             times = plan_day(cfg, now.date())
             bot.send_plan(now.date(), times, "（测试示例，非正式计划）")
-        print("已发送：", [t.strftime("%H:%M") for t in times])
+        if cfg.plan_webhook_url:
+            print("已发送：", [t.strftime("%H:%M") for t in times])
+        else:
+            print("summary.plan_webhook_url 为空，未发送")
         return
     if args.check_now:
         bot.run_check("手动命令")

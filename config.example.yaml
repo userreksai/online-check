@@ -58,7 +58,9 @@ summary:
   webhook_url: "https://open.larksuite.com/open-apis/bot/v2/hook/xxxxxxxx"
   webhook_secret: ""  # 自定义机器人开启了“签名校验”时填写
   post_in_chat: false # 是否同时由应用机器人把汇总发到查岗群
-  send_daily_plan: true  # 每天生成随机查岗时间后，把当天的查岗时间发到这个 webhook 群
+  # 专门通知“今日查岗安排”（每天 00:00 推送当天随机查岗时间）的 webhook；留空则不推送
+  plan_webhook_url: ""
+  plan_webhook_secret: ""   # 该机器人开启“签名校验”时填写
 
 state_file: "state.json"     # 记录当天已计划/已执行的查岗时间，重启不会重复查岗
 log_file: "duty_check.log"

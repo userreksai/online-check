@@ -60,7 +60,8 @@ cp config.example.yaml config.yaml
 - `exempt_users`：免检人员英文名，不参与统计。
 - `admins`：可以 @机器人 触发查岗的人（英文名或 open_id）。
 - `summary.webhook_url`：汇总推送地址。
-- `summary.send_daily_plan`：每天 00:00 生成当天随机查岗时间后，把时间发到 webhook 群（默认开启）。
+- `summary.webhook_url`：只用于查岗结果汇总。
+- `summary.plan_webhook_url`：专门推送“今日查岗安排”（每天 00:00 发当天随机查岗时间）；留空则不推送。
 - `spreadsheet.rest_codes`：休息/请假代码（休、年假、事假、病假、调休等），不算当班，也不会提示未识别。
 - `shifts`：班次表，已按你给的班次填好，调整班次只改这里。
 
@@ -112,7 +113,7 @@ nano config.yaml
 # 5. 验证
 ./venv/bin/python main.py --list-chats    # 查 chat_id 填回 config.yaml
 ./venv/bin/python main.py --dry-run       # 看当班人员和账号匹配，不发消息
-./venv/bin/python main.py --send-plan     # 把今天的查岗时间发到汇总 webhook 群（测试）
+./venv/bin/python main.py --send-plan     # 把今天的查岗时间发到 plan_webhook_url（测试）
 ./venv/bin/python main.py --check-now     # 实际跑一轮（会等回复窗口结束再发汇总）
 ```
 
