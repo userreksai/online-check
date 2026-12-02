@@ -278,7 +278,6 @@ class DutyBot:
                                       T(f"（{d.name}，{d.code}）")])
                     else:
                         lines.append([T(f"　• {d.name}（{d.code}）[未找到账号]")])
-                lines.append([T("请以上同事尽快在群内回复截图。")])
             else:
                 lines.append([T("🎉 全部当班人员均已回复")])
 
