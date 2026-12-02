@@ -187,14 +187,20 @@ class NameResolver:
     优先级：
       1. config.yaml 的 user_map 手动映射（不区分大小写）
       2. 群成员显示名与英文名完全相同（不区分大小写）
-      3. 群成员显示名里含有该英文名这个“单词”，例如显示名 “张三 zhangsan” / “zhangsan(张三)”
+      3. 群成员显示名里含有该英文名这个“单词”，例如显示名 “张三 zhangsan” / “zhangsan(张三)” /
+         “中心-Kwen（10:00-19:00）” / “中心 - 北欧 10:00-19:00B（Beiou）”
          —— 仅当只有一个群成员匹配时才采用，避免误判
+         先按完整单词（可含 . _ -，如 zhang.san）匹配，匹配不到再按拆开后的片段匹配
     """
+
+    # 连续的英文/数字，中间允许 . _ - 连接；前后的标点、中文、全角括号都不算进去
+    _WORD = re.compile(r"[A-Za-z0-9]+(?:[._\-][A-Za-z0-9]+)*")
 
     def __init__(self, members: List[Dict[str, Any]], overrides: Dict[str, str]):
         self.overrides = {k.strip().lower(): v.strip() for k, v in (overrides or {}).items()}
         self.full: Dict[str, str] = {}
         self.token_hits: Dict[str, set] = {}
+        self.part_hits: Dict[str, set] = {}
         self.id2name: Dict[str, str] = {}
         for m in members:
             oid, name = m.get("member_id"), (m.get("name") or "").strip()
@@ -202,8 +208,10 @@ class NameResolver:
                 continue
             self.id2name[oid] = name
             self.full.setdefault(name.lower(), oid)
-            for tok in re.findall(r"[A-Za-z0-9._\-]+", name):
+            for tok in self._WORD.findall(name):
                 self.token_hits.setdefault(tok.lower(), set()).add(oid)
+                for part in re.split(r"[._\-]", tok):
+                    self.part_hits.setdefault(part.lower(), set()).add(oid)
 
     def resolve(self, name: str) -> Optional[str]:
         k = name.strip().lower()
@@ -213,7 +221,10 @@ class NameResolver:
             return self.overrides[k]
         if k in self.full:
             return self.full[k]
-        hits = self.token_hits.get(k) or set()
-        if len(hits) == 1:
-            return next(iter(hits))
+        for table in (self.token_hits, self.part_hits):
+            hits = table.get(k) or set()
+            if len(hits) == 1:
+                return next(iter(hits))
+            if len(hits) > 1:
+                return None  # 有多人同名，交给 user_map 手动指定
         return None
