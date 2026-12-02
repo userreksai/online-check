@@ -252,22 +252,39 @@ class DutyBot:
         if skipped:
             lines.append([T("当前排班表中无人当班，本次未发起查岗。")])
         else:
-            lines.append([T(f"查岗时间：{start:%H:%M}，回复截止：{deadline:%H:%M}")])
-            lines.append([T(f"当班人员（{len(duties)} 人）：" +
-                            "、".join(f"{d.name}({d.code} {d.start:%H:%M}-{d.end:%H:%M})" for d in duties))])
+            lines.append([T(f"查岗时间：{start:%H:%M}　回复截止：{deadline:%H:%M}")])
+            lines.append([T(" ")])
+
+            # 当班人员：按班次分组，每个班次一行
+            lines.append([T(f"📋 当班人员（{len(duties)} 人）")])
+            groups: Dict[Tuple[str, str], List[str]] = {}
+            for d in duties:
+                key = (d.code, f"{d.start:%H:%M}-{d.end:%H:%M}")
+                groups.setdefault(key, []).append(d.name)
+            for (code, span), names in groups.items():
+                lines.append([T(f"　• {code}（{span}）{len(names)} 人：{'、'.join(names)}")])
+            lines.append([T(" ")])
+
+            missing_names = {d.name for d in missing}
+            replied = [d.name for d in duties if d.name not in missing_names]
+            if replied:
+                lines.append([T(f"✅ 已回复（{len(replied)} 人）：{'、'.join(replied)}")])
+
             if missing:
-                row = [T(f"未回复（{len(missing)} 人）：")]
+                lines.append([T(f"❌ 未回复（{len(missing)} 人）：")])
                 for d in missing:
                     if ids.get(d.name):
-                        row += [{"tag": "at", "user_id": ids[d.name]}, T(f"({d.name}) ")]
+                        lines.append([T("　• "), {"tag": "at", "user_id": ids[d.name]},
+                                      T(f"（{d.name}，{d.code}）")])
                     else:
-                        row.append(T(f"{d.name}[未找到账号] "))
-                lines.append(row)
+                        lines.append([T(f"　• {d.name}（{d.code}）[未找到账号]")])
                 lines.append([T("请以上同事尽快在群内回复截图。")])
             else:
-                lines.append([T("全部当班人员均已回复 ✅")])
+                lines.append([T("🎉 全部当班人员均已回复")])
+
             unmapped = [n for n, v in ids.items() if not v]
             if unmapped:
+                lines.append([T(" ")])
                 lines.append([T("⚠ 以下英文名未能匹配到群成员（按未回复处理，请在 user_map 中配置）：" +
                                 "、".join(unmapped))])
         if unknown:
