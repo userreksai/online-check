@@ -28,7 +28,8 @@ check:
     - ["10:00", "19:00"]
   exclude:                          # 不会被选中的时间段（吃饭休息）
     - ["12:00", "13:00"]
-  times_per_day: 1                  # 每天随机查岗次数，默认 1
+  times_per_day: 1                  # 每天随机查岗次数，默认 1（per_window: true 时不生效）
+  per_window: false                 # true = 每个 windows 时段各随机查岗一次，例如上午一次、下午一次
   min_gap_minutes: 60               # 多次查岗时两次之间的最小间隔（分钟），不能小于 60
   weekdays: [1, 2, 3, 4, 5, 6, 7]   # 哪些天查岗，1=周一 … 7=周日
   require_image: false              # true = 必须发图片（或含图片的富文本）才算回复；false = 发任何消息都算

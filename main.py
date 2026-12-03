@@ -58,6 +58,8 @@ class Config:
         self.windows = [tuple(w) for w in ck.get("windows", [["10:00", "19:00"]])]
         self.excludes = [tuple(w) for w in ck.get("exclude", [["12:00", "13:00"]])]
         self.times_per_day = max(1, int(ck.get("times_per_day", 1)))
+        # true = 每个 windows 时段各随机查岗一次（此时忽略 times_per_day）
+        self.per_window = bool(ck.get("per_window", False))
         # 同一天多次查岗之间的最小间隔（分钟），至少 60
         self.min_gap_minutes = max(60, int(ck.get("min_gap_minutes", 60)))
         self.weekdays = set(ck.get("weekdays", [1, 2, 3, 4, 5, 6, 7]))
@@ -397,9 +399,9 @@ class DutyBot:
 
 
 # ====================== 每日随机调度 ======================
-def allowed_minutes(cfg: Config) -> List[int]:
+def allowed_minutes(cfg: Config, windows: Optional[List[tuple]] = None) -> List[int]:
     allow: Set[int] = set()
-    for a, b in cfg.windows:
+    for a, b in (cfg.windows if windows is None else windows):
         allow |= set(range(parse_hhmm(a), parse_hhmm(b)))
     for a, b in cfg.excludes:
         allow -= set(range(parse_hhmm(a), parse_hhmm(b)))
@@ -412,10 +414,13 @@ def plan_day(cfg: Config, day: dt.date, after: Optional[dt.datetime] = None) -> 
     - 只在 windows 内、避开 exclude（吃饭时间）；
     - 任意两次间隔 >= min_gap_minutes（至少 60 分钟），且不短于回复窗口；
     - 区间放不下这么多次时，尽量多排，并在日志里警告。
+    per_window=true 时改为每个 windows 时段各随机一次（同样避开 exclude、遵守最小间隔）。
     """
     if day.isoweekday() not in cfg.weekdays:
         return []
     base = dt.datetime.combine(day, dt.time(0, 0), tzinfo=cfg.tz)
+    if cfg.per_window:
+        return plan_day_per_window(cfg, base, after)
     mins = allowed_minutes(cfg)
     if after is not None:
         mins = [m for m in mins if base + dt.timedelta(minutes=m) > after + dt.timedelta(minutes=1)]
@@ -443,6 +448,24 @@ def plan_day(cfg: Config, day: dt.date, after: Optional[dt.datetime] = None) -> 
         pick.sort()
         if len(pick) < n:
             log.warning("查岗区间放不下 %d 次（间隔 >= %d 分钟），今天只安排 %d 次", n, gap, len(pick))
+    return [base + dt.timedelta(minutes=m, seconds=random.randint(0, 59)) for m in pick]
+
+
+def plan_day_per_window(cfg: Config, base: dt.datetime,
+                        after: Optional[dt.datetime] = None) -> List[dt.datetime]:
+    """每个 windows 时段各随机挑一个查岗时间。已经过去的时段（如中途重启）跳过。"""
+    gap = max(cfg.min_gap_minutes, cfg.reply_minutes + 1)
+    pick: List[int] = []
+    for w in sorted(cfg.windows, key=lambda x: parse_hhmm(x[0])):
+        mins = allowed_minutes(cfg, [w])
+        if after is not None:
+            mins = [m for m in mins if base + dt.timedelta(minutes=m) > after + dt.timedelta(minutes=1)]
+        mins = [m for m in mins if all(abs(m - x) >= gap for x in pick)]
+        if not mins:
+            log.warning("时段 %s-%s 今天没有可用的查岗时间，跳过", w[0], w[1])
+            continue
+        pick.append(random.choice(mins))
+    pick.sort()
     return [base + dt.timedelta(minutes=m, seconds=random.randint(0, 59)) for m in pick]
 
 

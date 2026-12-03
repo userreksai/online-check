@@ -58,6 +58,18 @@ cp config.example.yaml config.yaml
 - `check.windows` / `check.exclude`：随机查岗区间和吃饭时间（北京时间），可写多段。
 - `check.reply_window_minutes`：回复窗口，默认 30。
 - `check.times_per_day`：每天随机查岗次数，默认 1；多次时任意两次间隔不小于 `check.min_gap_minutes`（默认且最少 60 分钟）。区间放不下时尽量多排并在日志警告。
+- `check.per_window`：设为 `true` 时，每个 `windows` 时段各随机查岗一次（避开 `exclude`，同样遵守最小间隔），`times_per_day` 不再生效。例如上午、下午各一次：
+
+  ```yaml
+  check:
+    windows:
+      - ["10:00", "12:00"]
+      - ["15:00", "18:00"]
+    exclude:
+      - ["12:00", "13:00"]
+      - ["16:00", "17:00"]
+    per_window: true
+  ```
 - `exempt_users`：免检人员英文名，不参与统计。
 - `admins`：可以 @机器人 触发查岗的人（英文名或 open_id）。
 - `summary.webhook_url`：汇总推送地址。
