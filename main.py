@@ -27,7 +27,8 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from lark_api import LarkAPI, LarkError, NameResolver, send_webhook
-from roster import DEFAULT_REST_CODES, Duty, Roster, on_duty_at, parse_hhmm, parse_roster, parse_shift_defs
+from roster import (DEFAULT_REST_CODES, Duty, Roster, normalize_regions, on_duty_at, parse_hhmm, parse_roster,
+                    parse_shift_defs, resolve_region)
 
 log = logging.getLogger("duty")
 
@@ -84,6 +85,8 @@ class Config:
         self.plan_webhook_secret = sm.get("plan_webhook_secret", "") or ""
 
         self.shifts = parse_shift_defs(c["shifts"])
+        # 地区关键字 -> 时区；每个人按排班表里自己那一行下方写的地区判断班次
+        self.regions = normalize_regions(c.get("regions"))
         self.state_file = c.get("state_file", "state.json")
         self.log_file = c.get("log_file", "duty_check.log")
 
@@ -139,11 +142,11 @@ class DutyBot:
         return out
 
     def load_roster(self, when: dt.datetime) -> Roster:
-        """读取当月排班；如果是每月 1 号，再读上个月（判断上月末的跨夜班）。"""
+        """读取当月排班；每月 1、2 号再读上个月（上月末的跨夜班，以及时区比北京晚的同事仍在上月最后一天）。"""
         sheets = self.api.list_sheets(self.cfg.sheet_token)
         by_title = {re.sub(r"\s+", "", s.get("title", "")): s for s in sheets}
         months = [(when.year, when.month)]
-        if when.day == 1:
+        if when.day <= 2:
             prev = when.replace(day=1) - dt.timedelta(days=1)
             months.append((prev.year, prev.month))
         roster: Optional[Roster] = None
@@ -169,7 +172,8 @@ class DutyBot:
 
     def current_duty(self, when: dt.datetime) -> Tuple[List[Duty], List[str]]:
         roster = self.load_roster(when)
-        return on_duty_at(when, roster, self.cfg.shifts, self.cfg.exempt, self.cfg.rest_codes)
+        return on_duty_at(when, roster, self.cfg.shifts, self.cfg.exempt, self.cfg.rest_codes,
+                          self.cfg.regions)
 
     # ---- 一次查岗 ----
     def run_check(self, trigger: str = "定时", trigger_msg_id: Optional[str] = None) -> bool:
@@ -259,7 +263,7 @@ class DutyBot:
             lines.append([T(f"📋 当班人员（{len(duties)} 人）")])
             groups: Dict[Tuple[str, str], List[str]] = {}
             for d in duties:
-                key = (d.code, f"{d.start:%H:%M}-{d.end:%H:%M}")
+                key = (d.code, duty_span_text(d, cfg.tz))
                 groups.setdefault(key, []).append(d.name)
             for (code, span), names in groups.items():
                 lines.append([T(f"　• {code}（{span}）{len(names)} 人：{'、'.join(names)}")])
@@ -480,6 +484,15 @@ def scheduler_loop(bot: DutyBot) -> None:
         time.sleep(15)
 
 
+def duty_span_text(d: Duty, base_tz: dt.tzinfo) -> str:
+    """'10:00-19:00'；外地时区再加上地区和北京时间对照，如 '亚美 10:00-19:00，北京 14:00-23:00'"""
+    local = f"{d.start:%H:%M}-{d.end:%H:%M}"
+    bs, be = d.start.astimezone(base_tz), d.end.astimezone(base_tz)
+    if (bs.hour, bs.minute, be.hour, be.minute) == (d.start.hour, d.start.minute, d.end.hour, d.end.minute):
+        return f"{d.region} {local}" if d.region and d.region != "北京" else local
+    return f"{d.region or '本地'} {local}，北京 {bs:%H:%M}-{be:%H:%M}"
+
+
 # ====================== 入口 ======================
 def setup_logging(path: str) -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
@@ -500,9 +513,15 @@ def dry_run(bot: DutyBot) -> None:
     r = bot.resolver(force=True)
     print(f"此刻当班 {len(duties)} 人（已排除免检）：")
     for d in duties:
-        print(f"  {d.name:<20} {d.code:<4} {d.span()}  -> {r.resolve(d.name) or '⚠ 未匹配到群成员'}")
+        print(f"  {d.name:<20} {d.code:<4} {duty_span_text(d, bot.cfg.tz)}  -> {r.resolve(d.name) or '⚠ 未匹配到群成员'}")
     if unknown:
         print("无法识别的班次代码：", unknown)
+    roster = bot.load_roster(now)
+    print("人员地区：")
+    for n in roster.names:
+        reg = resolve_region(roster.notes.get(n, []), bot.cfg.regions, bot.cfg.tz)
+        where = "排除（不计算）" if reg.tz is None else f"{reg.label or '未写地区，按默认'} -> {reg.tz}"
+        print(f"  {n:<20} {where}")
     print("管理员：", {a: r.resolve(a) for a in bot.cfg.admins})
     print("免检：", bot.cfg.exempt)
     print("今天随机查岗时间示例：", [t.strftime("%H:%M") for t in plan_day(bot.cfg, now.date())])
